@@ -38,6 +38,9 @@ use std::rc::Rc;
 
 use wasmi as eng;
 
+pub mod wasi;
+pub use wasi::WasiHost;
+
 // ---------------------------------------------------------------------------
 // Error
 // ---------------------------------------------------------------------------
@@ -197,11 +200,9 @@ fn take_active_store() -> Option<SharedStore> {
 // Store core
 // ---------------------------------------------------------------------------
 
-/// Per-store WASI state (placeholder until the WASI p1 host lands).
+/// Per-store user state (currently unused; WASI state lives in `WasiHost`).
 #[derive(Default)]
-pub struct StoreData {
-    pub(crate) wasi_exit_code: Option<u32>,
-}
+pub struct StoreData {}
 
 struct StoreCore {
     store: eng::Store<StoreData>,
@@ -1175,7 +1176,7 @@ enum Def {
         name: String,
         table: eng::Table,
     },
-    Wasi,
+    Wasi(WasiHost),
 }
 
 /// Linker for host imports.
@@ -1271,8 +1272,7 @@ impl Linker {
     /// implementation lands with milestone M4; until then this records the
     /// intent and `Instance::new` reports a clear error for WASI imports.
     pub fn add_wasi(&mut self, wasi: &mut WasiHost) -> Result<()> {
-        let _ = wasi;
-        self.defs.push(Def::Wasi);
+        self.defs.push(Def::Wasi(wasi.clone()));
         Ok(())
     }
 }
@@ -1280,60 +1280,6 @@ impl Linker {
 // ---------------------------------------------------------------------------
 // WasiHost (stub until M4)
 // ---------------------------------------------------------------------------
-
-/// WASI Preview 1 host configuration attached to a `Linker`.
-pub struct WasiHost {
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    preopens: Vec<(String, String)>,
-    stdio: (i32, i32, i32),
-    return_on_exit: bool,
-    exit_code: Option<u32>,
-}
-
-impl WasiHost {
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            args: Vec::new(),
-            env: Vec::new(),
-            preopens: Vec::new(),
-            stdio: (0, 1, 2),
-            return_on_exit: false,
-            exit_code: None,
-        })
-    }
-
-    pub fn set_args(&mut self, args: &[&str]) -> Result<()> {
-        self.args = args.iter().map(|s| s.to_string()).collect();
-        Ok(())
-    }
-
-    pub fn set_env(&mut self, env: &[(&str, &str)]) -> Result<()> {
-        self.env = env
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        Ok(())
-    }
-
-    pub fn add_preopen(&mut self, guest_path: &str, host_path: &str) -> Result<()> {
-        self.preopens
-            .push((guest_path.to_string(), host_path.to_string()));
-        Ok(())
-    }
-
-    pub fn set_stdio_fds(&mut self, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) {
-        self.stdio = (stdin_fd, stdout_fd, stderr_fd);
-    }
-
-    pub fn set_return_on_exit(&mut self, return_on_exit: bool) {
-        self.return_on_exit = return_on_exit;
-    }
-
-    pub fn exit_code(&self) -> Option<u32> {
-        self.exit_code
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Instance
@@ -1422,7 +1368,6 @@ impl Instance {
     pub fn new(store: &Store, module: &Module, linker: Option<&Linker>) -> Result<Self> {
         let core = store.core.as_mut();
         let mut eng_linker: eng::Linker<StoreData> = eng::Linker::new(&core.store.engine());
-        let mut has_wasi = false;
         // pre-created host func handles: (module, name) → Func. Needed so the
         // wasm function index space can be reconstructed (imports resolve to
         // these exact handles).
@@ -1466,15 +1411,12 @@ impl Instance {
                             .define(module, name, eng::Extern::Table(*table))
                             .map_err(|e| err(ErrorKind::Link, e.to_string()))?;
                     }
-                    Def::Wasi => has_wasi = true,
+                    Def::Wasi(host) => {
+                        wasi::define_wasi(&mut eng_linker, host)
+                            .map_err(|e| err(ErrorKind::Link, e.to_string()))?;
+                    }
                 }
             }
-        }
-        if has_wasi {
-            return Err(err(
-                ErrorKind::Link,
-                "wasmz-shim: WASI preview-1 host is not implemented yet (milestone M4)",
-            ));
         }
         let inst = eng_linker
             .instantiate_and_start(&mut core.store, &module.module)
@@ -1883,5 +1825,70 @@ mod tests {
         let e = inst.call("call_fail", &[], &[ValKind::I32]).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Runtime);
         assert!(e.message().contains("boom"));
+    }
+}
+
+#[cfg(test)]
+mod wasi_tests {
+    use super::*;
+    use crate::wasi::WasiHost;
+
+    /// WASI module: writes "hello wasi\n" to stdout via fd_write, then
+    /// proc_exit(0). iov at 200, nwritten at 300.
+    const WASI_WAT: &str = r#"
+        (module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (import "wasi_snapshot_preview1" "fd_write"
+                (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 100) "hello wasi\n")
+            (data (i32.const 200) "\64\00\00\00\0b\00\00\00")
+            (func (export "_start")
+                (drop (call $fd_write (i32.const 1) (i32.const 200) (i32.const 1) (i32.const 300)))
+                (call $exit (i32.const 0)))
+        )
+    "#;
+
+    #[test]
+    fn wasi_start_write_and_exit() {
+        let engine = Engine::new().unwrap();
+        let store = Store::new(&engine).unwrap();
+        set_active_store(&store);
+        let mut wasi = WasiHost::new().unwrap();
+        wasi.set_args(&["prog"]).unwrap();
+        wasi.set_env(&[("A", "1")]).unwrap();
+        wasi.set_return_on_exit(true);
+        let mut linker = Linker::new().unwrap();
+        linker.add_wasi(&mut wasi).unwrap();
+        let module = Module::compile(&engine, WASI_WAT.as_bytes()).unwrap();
+        let inst = Instance::new(&store, &module, Some(&linker)).unwrap();
+
+        // proc_exit(0) surfaces as a trap from call_start; lexe then reads
+        // the exit code from the same WasiHost handle
+        let res = inst.call_start();
+        assert!(res.is_err(), "proc_exit must trap");
+        assert_eq!(wasi.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn wasi_initialize_reactor() {
+        const WAT: &str = r#"
+            (module
+                (import "wasi_snapshot_preview1" "clock_time_get"
+                    (func $clock (param i32 i64 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "_initialize")
+                    (drop (call $clock (i32.const 0) (i64.const 0) (i32.const 8))))
+            )
+        "#;
+        let engine = Engine::new().unwrap();
+        let store = Store::new(&engine).unwrap();
+        set_active_store(&store);
+        let mut wasi = WasiHost::new().unwrap();
+        let mut linker = Linker::new().unwrap();
+        linker.add_wasi(&mut wasi).unwrap();
+        let module = Module::compile(&engine, WAT.as_bytes()).unwrap();
+        let inst = Instance::new(&store, &module, Some(&linker)).unwrap();
+        inst.initialize().unwrap();
     }
 }

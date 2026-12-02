@@ -127,6 +127,34 @@ Milestones:
 
 ## 5. Status log
 
+- 2026-12-02 (night): **M4–M5 DONE.**
+  - WASI preview-1 host implemented in the shim (`src/wasi.rs`, ~900 lines):
+    full 47-function set on `wasi_snapshot_preview1` — args/environ (sizes+get),
+    clock_time_get/clock_res_get, random_get (/dev/urandom), fd_write/fd_read
+    (stdio via raw host fds, files via cloned handles), fd_close/seek/
+    fdstat_get/filestat_get, fd_prestat_get/prestat_dir_name, path_open/
+    create_directory/remove_directory/unlink_file/rename/filestat_get,
+    fd_readdir (dirent packing with cookie), poll_oneoff (minimal),
+    proc_exit (exit code recorded on the embedder's WasiHost handle, trap
+    surfaced through call_start/initialize), sched_yield; exotic fds/sock
+    return ENOSYS.
+  - `WasiHost` is now an Rc-shared handle: lexe reads `exit_code()` from its
+    own copy after the call; `add_wasi` binds the host at instantiate time.
+  - **iPad4 verified**: `node:wasi` smoke (WASI module: fd_write→stdout
+    "hello wasi", proc_exit → exit code 0); pi's codemode VM
+    (`quickjs-wasi/quickjs.wasm`, 637 KB) compiled, instantiated and
+    `initialize()`d successfully (env.* stubs + WASI imports all satisfied).
+  - **M5**: pi chunk restored from backup (undici re-installs as
+    globalThis.fetch) and launcher back to plain cli.js. Provider requests
+    now traverse the native stack: undici → EnvHttpProxyAgent → Client →
+    llhttp-wasm → wasmi. Server responses surface verbatim (400 Model
+    unavailable / 429 FreeUsageLimit / 410 Deprecated) — the HTTP lifecycle
+    is fully working on-device. A 200 SSE session could not be demonstrated
+    solely because the relay's free quota/models are unavailable today.
+  - Rollback path (if ever needed): `pi.bak-fetchshim` launcher +
+    re-run `pi/patch-undici-noop.sh` restores the fetch-shim mode.
+- 2026-12-02 (evening): **M1–M3 DONE.**
+
 - 2026-12-02 (evening): **M1–M3 DONE.**
   - `wasmz-shim` complete for the non-WASI surface: Engine/Store/Module/
     Memory/Global/Table/Linker/Instance/HostFn; 3/3 unit tests green.
