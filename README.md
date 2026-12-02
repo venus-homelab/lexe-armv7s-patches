@@ -1,8 +1,10 @@
 # lexe-armv7s-patches
 
-All local changes required to run [lexe](https://github.com/earendil-works/pi)
-LLRT fork) on iPad4 (armv7s / iOS 10.3.3), kept separate from the
-[lexe-ipad](https://github.com/venus-homelab/lexe-ipad) full-tree repo.
+All local changes required to run
+[lexe](https://github.com/Ray-D-Song/lexe) (LLRT fork) on iPad4 (armv7s /
+iOS 10.3.3). The full-tree working copy lives locally (`~/homelab/lexe-src`,
+no remote); this repo holds only the diffs so they replay onto any fresh
+checkout.
 
 ## Layout
 
@@ -17,6 +19,7 @@ LLRT fork) on iPad4 (armv7s / iOS 10.3.3), kept separate from the
 | `scripts/build-compat.sh` + `scripts/ios-compat-armv7s.c` | armv7s libios-compat stubs (utimensat etc.) |
 | `scripts/shims/` | ar/ranlib → llvm-ar darwin-format shims |
 | `patches/lexe_fs/lib.rs.orig` | pre-pitch backup of the fs file we edited |
+| `pi/` | device-side patches for running pi on lexe (undici WASM workaround) |
 
 ## Apply
 
@@ -61,7 +64,9 @@ ssh ipad 'test -s /var/mobile/.local/bin/lexe.new && mv /var/mobile/.local/bin/l
 
 lexe runs on iPad4: `console.log`, `fs` sync APIs, `crypto.createHash`,
 `path.join`, `require()` of node_modules packages all verified on device.
-`pi` (earendil-works AI coding agent) also runs — see lexe-ipad docs/lexe.md §10.
+`pi` (AI coding agent) also runs end-to-end over a `node:http`-based fetch shim
+— see `pi/README.md`.
 
-Known gaps: `node:stream` JS module not registered upstream (fs sync APIs OK),
-`node:webassembly` removed, snmalloc removed on iOS.
+Known gaps: `node:webassembly` removed (wasmz needs Zig 0.17, no iOS target;
+undici-based HTTP therefore needs the `pi/` workaround — a wasmi-engine port
+is planned to restore it), snmalloc removed on iOS.
