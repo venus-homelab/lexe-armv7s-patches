@@ -7,3 +7,7 @@ license = "MIT"
 
 [dependencies]
 wasmi = "2.0.5"
+# same major as lexe's own wasmparser; used to recover the wasm function index
+# space (imports + export name→index) that the wasmz API exposes but wasmi
+# handles do not
+wasmparser = { version = "0.239", default-features = false, features = ["std"] }

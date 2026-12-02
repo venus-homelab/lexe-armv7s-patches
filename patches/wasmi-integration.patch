@@ -1,0 +1,73 @@
+diff --git a/lexe_core/Cargo.toml b/lexe_core/Cargo.toml
+index 4b2e31b..e9da622 100644
+--- a/lexe_core/Cargo.toml
++++ b/lexe_core/Cargo.toml
+@@ -48,6 +48,7 @@ base = [
+   "util",
+   "v8",
+   "vm",
++  "webassembly",
+   "zlib",
+ ]
+ abort = ["lexe_modules/abort"]
+diff --git a/lexe_modules/Cargo.toml b/lexe_modules/Cargo.toml
+index 9968f8f..b2c8eb6 100644
+--- a/lexe_modules/Cargo.toml
++++ b/lexe_modules/Cargo.toml
+@@ -77,6 +77,7 @@ base = [
+   "util",
+   "v8",
+   "vm",
++  "webassembly",
+   "worker-threads",
+   "zlib",
+   "sqlite",
+diff --git a/modules/lexe_webassembly/Cargo.toml b/modules/lexe_webassembly/Cargo.toml
+index 3ea47fd..b122b0f 100644
+--- a/modules/lexe_webassembly/Cargo.toml
++++ b/modules/lexe_webassembly/Cargo.toml
+@@ -15,7 +15,10 @@ path = "src/lib.rs"
+ lexe_utils = { version = "0.1.13", path = "../../libs/lexe_utils", default-features = false }
+ rquickjs = { version = "=0.12.1", features = ["loader", "std"], default-features = false }
+ wasmparser = { version = "=0.239.0", default-features = false, features = ["validate", "features", "std", "simd"] }
+-wasmz = { git = "https://github.com/Ray-D-Song/wasmz.git", tag = "v0.1.7" }
++# wasmi-backed drop-in replacement for the wasmz safe API (armv7s port);
++# upstream git dep kept for reference:
++# wasmz = { git = "https://github.com/Ray-D-Song/wasmz.git", tag = "v0.1.7" }
++wasmz = { path = "/home/hesper/homelab/lexe-armv7s-patches/wasmi-port/wasmz-shim", package = "wasmz-shim" }
+ 
+ [dev-dependencies]
+ lexe_test = { path = "../../libs/lexe_test" }
+diff --git a/modules/lexe_webassembly/src/realm.rs b/modules/lexe_webassembly/src/realm.rs
+index 497407f..6f3034b 100644
+--- a/modules/lexe_webassembly/src/realm.rs
++++ b/modules/lexe_webassembly/src/realm.rs
+@@ -98,6 +98,9 @@ impl WasmRealm {
+     pub(crate) fn new(ctx: &Ctx<'_>, errors: ErrorConstructors) -> Self {
+         let engine = crate::engine::new_engine().expect("wasmz Engine::new must succeed");
+         let store = wasmz::Store::new(&engine).expect("wasmz Store::new must succeed");
++        // wasmi-shim hook: standalone Memory/Global/Table construction binds
++        // to the active store; wasmz kept them engine-level instead.
++        wasmz::set_active_store(&store);
+         let state = Rc::new(HostState::new(ctx, errors));
+         Self {
+             state,
+@@ -305,12 +308,16 @@ pub fn realm(ctx: &Ctx<'_>) -> Result<Rc<WasmRealm>> {
+     let realm_id = holder.try_borrow().map(|b| b.realm_id).map_err(|_| {
+         rquickjs::Exception::throw_internal(ctx, "WebAssembly realm is being torn down")
+     })?;
+-    lookup_in_registry(ctx, realm_id).ok_or_else(|| {
++    let realm = lookup_in_registry(ctx, realm_id).ok_or_else(|| {
+         rquickjs::Exception::throw_internal(
+             ctx,
+             "WebAssembly realm state is not initialized for this context",
+         )
+-    })
++    })?;
++    // wasmi-shim hook: keep the active store in sync when JS from a realm that
++    // is not the most recently created one touches wasm objects.
++    wasmz::set_active_store(&realm.store);
++    Ok(realm)
+ }
+ 
+ #[cfg(test)]

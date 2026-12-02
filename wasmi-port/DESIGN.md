@@ -127,5 +127,39 @@ Milestones:
 
 ## 5. Status log
 
+- 2026-12-02 (evening): **M1–M3 DONE.**
+  - `wasmz-shim` complete for the non-WASI surface: Engine/Store/Module/
+    Memory/Global/Table/Linker/Instance/HostFn; 3/3 unit tests green.
+  - Architecture notes that differ from the original design:
+    - Store sharing uses `Rc<UnsafeCell<StoreCore>>` + `Deref` (not
+      `RefCell`): wasmi executes wasm *inside* the shim call while host
+      callbacks re-enter shim handles (lexe's `sync_all_*`), which a
+      `RefCell` would panic on. Unchecked aliasing mirrors wasmz's C-level
+      semantics; safety rests on single-threaded QuickJS + the thread-bound
+      assertion.
+    - Funcref identity: wasmi handles have no public Hash/Eq, so the shim
+      recovers the **wasm function index space from the original binary**
+      with wasmparser (imports order + export name→index) and keys
+      everything on real wasm indices; funcref *values* flowing as plain
+      `Val::FuncRef` use synthetic high-range tokens
+      (`SYNTH_FUNC_BASE = 1<<31`).
+    - Start sections run inside `Instance::new` (wasmi only offers
+      `instantiate_and_start`); `run_start` is a no-op, `call_start` /
+      `initialize` call the `_start` / `_initialize` exports.
+  - lexe integration (patches/lexe-src-changes.patch + wasmi-integration.patch):
+    `webassembly` feature re-enabled in base, wasmz git dep swapped for the
+    shim path dep, and 2 one-line hooks in `realm.rs` (`install` +
+    `realm(ctx)` → `wasmz::set_active_store`) so standalone objects land in
+    the realm's store.
+  - Verified end-to-end:
+    - host native lexe: `typeof WebAssembly === "object"`, Module/Instance/
+      exports calls, standalone Memory/Global
+    - **iPad4 (armv7s/iOS 10.3.3): `typeof WebAssembly === "object"`,
+      add(20,22)=42, Memory 65536 bytes, and undici's llhttp-wasm
+      instantiated + `llhttp_execute` parsing a real HTTP/1.1 response with
+      the full callback lifecycle (rc=0, 7 callbacks)**
+  - Debugging note for posterity: undici's llhttp `TYPE` enum is
+    `{BOTH:0, REQUEST:1, RESPONSE:2}` (≠ llhttp C's REQUEST=0/RESPONSE=1);
+    passing 1 parses responses as requests → `HPE_INVALID_METHOD`.
 - 2026-12-02: pi HTTP unblocked device-side (see `pi/README.md`); ground-truth
-  experiments (§0) done; design written. Next: M1 shim skeleton.
+  experiments (§0) done; design written.

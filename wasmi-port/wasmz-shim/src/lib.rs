@@ -9,7 +9,7 @@
 //!
 //! wasmz keeps handles at engine level with raw-pointer memory views; wasmi
 //! binds every entity to a [`wasmi::Store`]. Each shim handle therefore
-//! carries an `Rc<RefCell<StoreCore>>`, and `&self` methods borrow the core
+//! carries an `Rc<UnsafeCell<StoreCore>>`, and `&self` methods reach the core
 //! internally. Linear-memory views (`as_slice`/`as_slice_mut`/`data_ptr`)
 //! return raw pointers into the wasmi allocation under the same contract
 //! wasmz documented ("no concurrent access / grow while the view is live").
@@ -31,7 +31,7 @@
 //! [`wasmz`]: https://github.com/Ray-D-Song/wasmz
 //! [`wasmi`]: https://github.com/paritytech/wasmi
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
@@ -186,11 +186,11 @@ thread_local! {
 /// lookup) so that `Memory::new` / `Global::new` / `Table::new` land in the
 /// realm's store exactly like wasmz's engine-level handles.
 pub fn set_active_store(store: &Store) {
-    ACTIVE_STORE.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&store.core)));
+    ACTIVE_STORE.with(|slot| *slot.borrow_mut() = Some(store.core.clone()));
 }
 
 fn take_active_store() -> Option<SharedStore> {
-    ACTIVE_STORE.with(|slot| slot.borrow().as_ref().map(Rc::clone))
+    ACTIVE_STORE.with(|slot| slot.borrow().as_ref().cloned())
 }
 
 // ---------------------------------------------------------------------------
@@ -206,18 +206,24 @@ pub struct StoreData {
 struct StoreCore {
     store: eng::Store<StoreData>,
     next_id: Cell<u64>,
-    /// token → (func, owner instance id)
+    /// opaque funcref tokens (Val::FuncRef) → (func, owner instance id).
+    /// Keys live in a high range so they never collide with real wasm
+    /// function indices, which live per-instance in `Instance::idx_map`.
     funcs: HashMap<u64, (eng::Func, u64)>,
     /// raw externref payload → wasmi handle
     externrefs: HashMap<usize, eng::ExternRef>,
     thread_bound: ThreadBound,
 }
 
+/// First synthetic funcref token; real wasm function indices are far smaller
+/// (fits u32: lexe carries funcref payloads as `Val::FuncRef(Option<u32>)`).
+const SYNTH_FUNC_BASE: u64 = 1 << 31;
+
 impl StoreCore {
     fn new(engine: &eng::Engine) -> Self {
         Self {
             store: eng::Store::new(engine, StoreData::default()),
-            next_id: Cell::new(1),
+            next_id: Cell::new(SYNTH_FUNC_BASE),
             funcs: HashMap::new(),
             externrefs: HashMap::new(),
             thread_bound: ThreadBound::new(),
@@ -230,10 +236,10 @@ impl StoreCore {
         id
     }
 
-    /// Registers `func` and returns a fresh token (wasmi handles carry no
-    /// public identity, so funcrefs that reach JS get one token per flow).
+    /// Registers `func` under a fresh opaque token (used for funcref values
+    /// whose wasm index is unknowable from wasmi handles).
     fn register_func(&mut self, func: eng::Func, owner: u64) -> u64 {
-        let tok = self.alloc_id() as u32 as u64;
+        let tok = self.alloc_id();
         self.funcs.insert(tok, (func, owner));
         tok
     }
@@ -255,7 +261,41 @@ impl StoreCore {
     }
 }
 
-type SharedStore = Rc<RefCell<StoreCore>>;
+/// Shared store core. Unchecked interior mutability mirrors wasmz's C-level
+/// semantics: wasmi suspends store access while a host callback runs, QuickJS
+/// is single-threaded, and the thread bound is asserted on entry to every
+/// public shim method — so aliasing `&mut StoreCore` across a host-call
+/// re-entrancy (lexe's `sync_all_*` inside host callbacks) never actually
+/// conflicts at runtime.
+#[derive(Clone)]
+struct SharedStore(Rc<UnsafeCell<StoreCore>>);
+
+impl SharedStore {
+    fn new(core: StoreCore) -> Self {
+        Self(Rc::new(UnsafeCell::new(core)))
+    }
+
+    /// Unchecked `&mut` access through the shared handle (see type docs).
+    #[inline]
+    fn as_mut(&self) -> &mut StoreCore {
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+impl std::ops::Deref for SharedStore {
+    type Target = StoreCore;
+    #[inline]
+    fn deref(&self) -> &StoreCore {
+        unsafe { &*self.0.get() }
+    }
+}
+
+impl std::ops::DerefMut for SharedStore {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut StoreCore {
+        unsafe { &mut *self.0.get() }
+    }
+}
 
 /// Debug guard asserting handles are used on their creating thread.
 #[derive(Debug)]
@@ -340,23 +380,98 @@ pub struct Store {
 impl Store {
     pub fn new(engine: &Engine) -> Result<Self> {
         Ok(Self {
-            core: Rc::new(RefCell::new(StoreCore::new(&engine.engine))),
+            core: SharedStore::new(StoreCore::new(&engine.engine)),
         })
+    }
+}
+
+/// Static index space of a module, recovered from the original binary with
+/// wasmparser (wasmi handles do not expose function indices).
+struct ModuleIndex {
+    /// every import in binary order: (module, name, is_func)
+    imports: Vec<(String, String, bool)>,
+    /// func exports: name → wasm function index
+    func_exports: HashMap<String, u32>,
+    /// imports + defined functions = size of the function index space
+    total_funcs: u32,
+}
+
+fn parse_module_index(bytes: &[u8]) -> ModuleIndex {
+    use wasmparser::{Payload, TypeRef};
+    let mut imports = Vec::new();
+    let mut func_exports = HashMap::new();
+    let mut import_funcs = 0u32;
+    let mut defined_funcs = 0u32;
+    // WAT text (test fixtures) has no binary index space; wasmi's `wat`
+    // feature accepts it but wasmparser cannot — degrade to an empty index.
+    let is_binary = bytes.len() >= 4 && &bytes[..4] == b"\0asm";
+    if is_binary {
+        parse_module_index_binary(
+            bytes,
+            &mut imports,
+            &mut func_exports,
+            &mut import_funcs,
+            &mut defined_funcs,
+        );
+    }
+    ModuleIndex {
+        imports,
+        func_exports,
+        total_funcs: import_funcs + defined_funcs,
+    }
+}
+
+fn parse_module_index_binary(
+    bytes: &[u8],
+    imports: &mut Vec<(String, String, bool)>,
+    func_exports: &mut HashMap<String, u32>,
+    import_funcs: &mut u32,
+    defined_funcs: &mut u32,
+) {
+    use wasmparser::{Payload, TypeRef};
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        match payload {
+            Ok(Payload::ImportSection(r)) => {
+                for imp in r {
+                    let Ok(imp) = imp else { break };
+                    let is_func = matches!(imp.ty, TypeRef::Func(_));
+                    if is_func {
+                        *import_funcs += 1;
+                    }
+                    imports.push((imp.module.to_string(), imp.name.to_string(), is_func));
+                }
+            }
+            Ok(Payload::FunctionSection(r)) => {
+                *defined_funcs = r.count();
+            }
+            Ok(Payload::ExportSection(r)) => {
+                for exp in r {
+                    let Ok(exp) = exp else { break };
+                    if matches!(exp.kind, wasmparser::ExternalKind::Func) {
+                        func_exports.insert(exp.name.to_string(), exp.index);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
 /// Compiled Wasm module.
 pub struct Module {
     module: Rc<eng::Module>,
+    index: Rc<ModuleIndex>,
 }
 
 impl Module {
     pub fn compile(engine: &Engine, wasm: &[u8]) -> Result<Self> {
-        eng::Module::new(&engine.engine, wasm)
-            .map(|module| Self {
-                module: Rc::new(module),
-            })
-            .map_err(|e| err(ErrorKind::Compile, e.to_string()))
+        let module = eng::Module::new(&engine.engine, wasm)
+            .map_err(|e| err(ErrorKind::Compile, e.to_string()))?;
+        let index = parse_module_index(wasm);
+        Ok(Self {
+            module: Rc::new(module),
+            index: Rc::new(index),
+        })
     }
 }
 
@@ -378,12 +493,14 @@ fn val_to_wasmi(core: &mut StoreCore, val: Val) -> eng::Val {
         Val::F32(f) => eng::Val::F32(eng::F32::from(f)),
         Val::F64(f) => eng::Val::F64(eng::F64::from(f)),
         Val::FuncRef(Some(tok)) => {
-            let f = core
-                .funcs
-                .get(&(tok as u64))
-                .map(|(f, _)| *f)
-                .unwrap_or_else(|| panic!("wasmz-shim: unknown funcref token {tok}"));
-            eng::Val::FuncRef(eng::Nullable::from(f))
+            // funcref payloads reaching wasm as plain values are opaque tokens
+            // (synthetic registry); wasm-index funcrefs flow through
+            // set_instance_func/Table instead. Unknown tokens degrade to null.
+            let f = core.funcs.get(&(tok as u64)).map(|(f, _)| *f);
+            match f {
+                Some(f) => eng::Val::FuncRef(eng::Nullable::from(f)),
+                None => eng::Val::FuncRef(eng::Nullable::Null),
+            }
         }
         Val::FuncRef(None) => eng::Val::FuncRef(eng::Nullable::Null),
         Val::ExternRef(raw) => {
@@ -441,14 +558,14 @@ impl Memory {
         }
         let core = take_active_store().unwrap_or_else(|| {
             // Fallback for standalone (non-lexe) use: a private throwaway store.
-            Rc::new(RefCell::new(StoreCore::new(&eng::Engine::default())))
+            SharedStore::new(StoreCore::new(&eng::Engine::default()))
         });
         let ty = memory_type(initial, max, is_64)?;
         let mem = {
-            let mut c = core.borrow_mut();
+            let c = core.as_mut();
             eng::Memory::new(&mut c.store, ty).map_err(|e| err(ErrorKind::Runtime, e.to_string()))?
         };
-        let id = Rc::new(core.borrow().alloc_id());
+        let id = Rc::new(core.alloc_id());
         Ok(Self {
             core,
             mem,
@@ -458,7 +575,7 @@ impl Memory {
     }
 
     fn bound(core: SharedStore, mem: eng::Memory) -> Self {
-        let id = Rc::new(core.borrow().alloc_id());
+        let id = Rc::new(core.alloc_id());
         Self {
             core,
             mem,
@@ -469,7 +586,7 @@ impl Memory {
 
     pub fn clone_handle(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            core: self.core.clone(),
             mem: self.mem,
             id: Rc::clone(&self.id),
             grow_seq: Rc::clone(&self.grow_seq),
@@ -477,14 +594,14 @@ impl Memory {
     }
 
     pub fn data_ptr(&self) -> *mut u8 {
-        self.core.borrow().thread_bound.assert();
-        let core = self.core.borrow();
+        self.core.thread_bound.assert();
+        let core = &*self.core;
         self.mem.data(&core.store).as_ptr() as *mut u8
     }
 
     pub fn data_len(&self) -> usize {
-        self.core.borrow().thread_bound.assert();
-        let core = self.core.borrow();
+        self.core.thread_bound.assert();
+        let core = &*self.core;
         self.mem.data(&core.store).len()
     }
 
@@ -505,8 +622,8 @@ impl Memory {
     /// Caller must ensure exclusive access while the mutable slice is live
     /// (same contract as wasmz). The slice writes through to engine memory.
     pub unsafe fn as_slice_mut(&mut self) -> &mut [u8] {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let len = self.mem.data(&core.store).len();
         let ptr = self.mem.data_mut(&mut core.store).as_mut_ptr();
         if ptr.is_null() || len == 0 {
@@ -517,18 +634,18 @@ impl Memory {
     }
 
     pub fn pages(&self) -> u64 {
-        self.core.borrow().thread_bound.assert();
-        let core = self.core.borrow();
+        self.core.thread_bound.assert();
+        let core = &*self.core;
         self.mem.size(&core.store)
     }
 
     pub fn min_pages(&self) -> u64 {
-        let core = self.core.borrow();
+        let core = &*self.core;
         self.mem.ty(&core.store).minimum()
     }
 
     pub fn max_pages(&self) -> Option<u64> {
-        let core = self.core.borrow();
+        let core = &*self.core;
         self.mem.ty(&core.store).maximum()
     }
 
@@ -537,7 +654,7 @@ impl Memory {
     }
 
     pub fn is_64(&self) -> bool {
-        let core = self.core.borrow();
+        let core = &*self.core;
         self.mem.ty(&core.store).is_64()
     }
 
@@ -550,8 +667,8 @@ impl Memory {
     }
 
     pub fn grow(&mut self, delta: u64) -> Option<u64> {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let prev = self.mem.grow(&mut core.store, delta).ok()?;
         drop(core);
         self.grow_seq.set(self.grow_seq.get() + 1);
@@ -588,7 +705,7 @@ pub struct Global {
 impl Global {
     pub fn new(kind: ValKind, is_mutable: bool, initial: Val) -> Result<Self> {
         let core = take_active_store().unwrap_or_else(|| {
-            Rc::new(RefCell::new(StoreCore::new(&eng::Engine::default())))
+            SharedStore::new(StoreCore::new(&eng::Engine::default()))
         });
         let mutability = if is_mutable {
             eng::Mutability::Var
@@ -596,30 +713,30 @@ impl Global {
             eng::Mutability::Const
         };
         let g = {
-            let mut c = core.borrow_mut();
-            let value = val_to_wasmi(&mut c, initial);
+            let c = core.as_mut();
+            let value = val_to_wasmi(c, initial);
             eng::Global::new(&mut c.store, value, mutability)
         };
-        let id = Rc::new(core.borrow().alloc_id());
+        let id = Rc::new(core.alloc_id());
         Ok(Self { core, g, id })
     }
 
     pub fn kind(&self) -> ValKind {
-        let core = self.core.borrow();
+        let core = &*self.core;
         let k = self.g.ty(&core.store).content();
         val_kind_from_wasmi(&k).unwrap_or(ValKind::I32)
     }
 
     pub fn is_mutable(&self) -> bool {
-        let core = self.core.borrow();
+        let core = &*self.core;
         self.g.ty(&core.store).mutability() == eng::Mutability::Var
     }
 
     pub fn get(&self) -> Val {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let v = self.g.get(&core.store);
-        val_from_wasmi(&mut core, v, 0).unwrap_or(Val::I32(0))
+        val_from_wasmi(core, v, 0).unwrap_or(Val::I32(0))
     }
 
     pub fn identity(&self) -> u64 {
@@ -627,9 +744,9 @@ impl Global {
     }
 
     pub fn set(&self, value: Val) -> Result<()> {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
-        let v = val_to_wasmi(&mut core, value);
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
+        let v = val_to_wasmi(core, value);
         self.g
             .set(&mut core.store, v)
             .map_err(|e| err(ErrorKind::Runtime, e.to_string()))
@@ -639,7 +756,7 @@ impl Global {
 impl Clone for Global {
     fn clone(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            core: self.core.clone(),
             g: self.g,
             id: Rc::clone(&self.id),
         }
@@ -715,17 +832,16 @@ impl Table {
         init_func: Option<(&Instance, u32)>,
     ) -> Result<Self> {
         let core = take_active_store().unwrap_or_else(|| {
-            Rc::new(RefCell::new(StoreCore::new(&eng::Engine::default())))
+            SharedStore::new(StoreCore::new(&eng::Engine::default()))
         });
         let ty = table_type(elem_kind, initial, max)?;
-        let mut c = core.borrow_mut();
+        let c = core.as_mut();
         let init: eng::Ref = match elem_kind {
             ValKind::ExternRef => eng::Ref::Extern(eng::Nullable::from(c.externref_for(init_externref))),
             _ => match init_func {
                 Some((inst, func_idx)) => {
-                    let tok = func_idx as u64;
-                    let f = c.funcs.get(&tok).map(|(f, _)| *f).ok_or_else(|| {
-                        err(ErrorKind::Unknown, format!("unknown funcref token {tok}"))
+                    let f = inst.func_by_index(&c, func_idx).ok_or_else(|| {
+                        err(ErrorKind::Unknown, format!("unknown funcref token {func_idx}"))
                     })?;
                     eng::Ref::Func(eng::Nullable::from(f))
                 }
@@ -746,7 +862,7 @@ impl Table {
     }
 
     pub fn len(&self) -> u32 {
-        let core = self.core.borrow();
+        let core = &*self.core;
         self.t.size(&core.store) as u32
     }
 
@@ -755,7 +871,7 @@ impl Table {
     }
 
     pub fn max_len(&self) -> Option<u32> {
-        let core = self.core.borrow();
+        let core = &*self.core;
         self.t.ty(&core.store).maximum().map(|v| v as u32)
     }
 
@@ -768,11 +884,11 @@ impl Table {
     }
 
     pub fn get_entry(&self, index: u32) -> Option<TableEntry> {
-        self.core.borrow().thread_bound.assert();
+        self.core.thread_bound.assert();
         // shadow lookup first: entries placed by set_instance_func keep their
         // original token/owner across the round-trip
         if let Some((tok, owner)) = self.shadow.borrow().get(&index) {
-            if self.core.borrow().funcs.contains_key(tok) {
+            if self.core.funcs.contains_key(tok) {
                 return Some(TableEntry::Func {
                     owner_id: *owner,
                     func_idx: *tok as u32,
@@ -780,7 +896,7 @@ impl Table {
                 });
             }
         }
-        let mut core = self.core.borrow_mut();
+        let core = self.core.as_mut();
         let r = self.t.get(&core.store, u64::from(index))?;
         Some(match r {
             eng::Ref::Func(nf) => match nf.val() {
@@ -802,16 +918,16 @@ impl Table {
     }
 
     pub fn set_null(&self, index: u32) -> bool {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let init = self.null_ref();
         self.shadow.borrow_mut().remove(&index);
         self.t.set(&mut core.store, u64::from(index), init).is_ok()
     }
 
     pub fn set_externref(&self, index: u32, raw_ref: usize) -> bool {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let h = core.externref_for(raw_ref);
         let init = eng::Ref::Extern(eng::Nullable::from(h));
         self.shadow.borrow_mut().remove(&index);
@@ -819,24 +935,25 @@ impl Table {
     }
 
     pub fn set_instance_func(&self, index: u32, owner: &Instance, func_idx: u32) -> bool {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
-        let tok = func_idx as u64;
-        let f = match core.funcs.get(&tok) {
-            Some((f, _)) => *f,
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
+        // func_idx is a wasm function index (lexe's export.index) or an
+        // opaque synthetic token from a funcref round-trip
+        let f = match owner.func_by_index(&core, func_idx) {
+            Some(f) => f,
             None => return false,
         };
         let init = eng::Ref::Func(eng::Nullable::from(f));
         self.shadow
             .borrow_mut()
-            .insert(index, (tok, owner.id()));
+            .insert(index, (u64::from(func_idx), owner.id()));
         self.t.set(&mut core.store, u64::from(index), init).is_ok()
     }
 
     pub fn set_host_func(&self, index: u32, func: &TableHostFunc) -> bool {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
-        let f = match make_host_func(&mut core, func) {
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
+        let f = match make_host_func(core, func) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -845,8 +962,8 @@ impl Table {
     }
 
     pub fn grow(&self, delta: u32, init_externref: usize) -> Option<u32> {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let init = eng::Ref::Extern(eng::Nullable::from(core.externref_for(init_externref)));
         let prev = self
             .t
@@ -861,9 +978,9 @@ impl Table {
         owner: Option<&Instance>,
         func_idx: u32,
     ) -> Option<u32> {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
-        let init = match owner.and_then(|_| core.funcs.get(&(func_idx as u64)).map(|(f, _)| *f)) {
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
+        let init = match owner.and_then(|o| o.func_by_index(&core, func_idx)) {
             Some(f) => eng::Ref::Func(eng::Nullable::from(f)),
             None => eng::Ref::Func(eng::Nullable::Null),
         };
@@ -875,10 +992,10 @@ impl Table {
     }
 
     pub fn grow_host_func(&self, delta: u32, func: Option<&TableHostFunc>) -> Option<u32> {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let init = match func {
-            Some(hf) => eng::Ref::Func(eng::Nullable::from(make_host_func(&mut core, hf).ok()?)),
+            Some(hf) => eng::Ref::Func(eng::Nullable::from(make_host_func(core, hf).ok()?)),
             None => eng::Ref::Func(eng::Nullable::Null),
         };
         let prev = self
@@ -899,7 +1016,7 @@ impl Table {
 impl Clone for Table {
     fn clone(&self) -> Self {
         Self {
-            core: Rc::clone(&self.core),
+            core: self.core.clone(),
             t: self.t,
             elem_kind: self.elem_kind,
             id: Rc::clone(&self.id),
@@ -1070,7 +1187,7 @@ pub struct Linker {
 impl Linker {
     pub fn new() -> Result<Self> {
         let core = take_active_store().unwrap_or_else(|| {
-            Rc::new(RefCell::new(StoreCore::new(&eng::Engine::default())))
+            SharedStore::new(StoreCore::new(&eng::Engine::default()))
         });
         Ok(Self {
             core,
@@ -1222,18 +1339,94 @@ impl WasiHost {
 // Instance
 // ---------------------------------------------------------------------------
 
+/// Materializes a linker `Def::Func` as a concrete wasmi host `Func` handle.
+fn compile_def_func(
+    core: &mut StoreCore,
+    ty: &eng::FuncType,
+    func: &Rc<TrappableHostFunc>,
+    trappable: bool,
+) -> eng::Func {
+    let f = HostFn(Rc::clone(func));
+    let bound = core.thread_bound.tid;
+    if trappable {
+        let wrapped =
+            move |mut caller: eng::Caller<'_, StoreData>,
+                  params: &[eng::Val],
+                  results: &mut [eng::Val]|
+                  -> std::result::Result<(), eng::Error> {
+                assert_eq!(
+                    bound,
+                    std::thread::current().id(),
+                    "wasmz-shim: host func invoked from a foreign thread"
+                );
+                let input: Vec<Val> = params.iter().filter_map(val_from_wasmi_shim).collect();
+                let mut out: Vec<Val> = results.iter().map(default_out_for).collect();
+                let memory = caller
+                    .get_export("memory")
+                    .and_then(|e| e.into_memory())
+                    .map(|m| {
+                        let len = m.data(&caller).len();
+                        let ptr = m.data(&caller).as_ptr() as *mut u8;
+                        (ptr, len)
+                    });
+                match f.call(HostCaller { memory }, &input, &mut out) {
+                    Ok(()) => {
+                        for (dst, src) in results.iter_mut().zip(out) {
+                            write_val(dst, src)?;
+                        }
+                        Ok(())
+                    }
+                    Err(msg) => Err(eng::Error::new(msg)),
+                }
+            };
+        eng::Func::new(&mut core.store, ty.clone(), wrapped)
+    } else {
+        let wrapped = move |caller: eng::Caller<'_, StoreData>,
+                            params: &[eng::Val],
+                            results: &mut [eng::Val]|
+              -> std::result::Result<(), eng::Error> {
+            assert_eq!(
+                bound,
+                std::thread::current().id(),
+                "wasmz-shim: host func invoked from a foreign thread"
+            );
+            let input: Vec<Val> = params.iter().filter_map(val_from_wasmi_shim).collect();
+            let mut out: Vec<Val> = results.iter().map(default_out_for).collect();
+            let _ = g_call(&f, &input, &mut out);
+            for (dst, src) in results.iter_mut().zip(out) {
+                write_val(dst, src)?;
+            }
+            Ok(())
+        };
+        eng::Func::new(&mut core.store, ty.clone(), wrapped)
+    }
+}
+
+fn g_call(f: &HostFn, input: &[Val], out: &mut [Val]) {
+    let _ = f.call(HostCaller { memory: None }, input, out);
+}
+
 /// Instantiated module.
 pub struct Instance {
     core: SharedStore,
     inst: eng::Instance,
     id: Rc<u64>,
+    module_index: Rc<ModuleIndex>,
+    /// wasm function index → func. Covers imported functions (pre-created
+    /// handles) and exported functions (resolved after instantiation).
+    /// Synthetic funcrefs live in `StoreCore::funcs` instead.
+    idx_map: RefCell<HashMap<u32, eng::Func>>,
 }
 
 impl Instance {
     pub fn new(store: &Store, module: &Module, linker: Option<&Linker>) -> Result<Self> {
-        let mut core = store.core.borrow_mut();
+        let core = store.core.as_mut();
         let mut eng_linker: eng::Linker<StoreData> = eng::Linker::new(&core.store.engine());
         let mut has_wasi = false;
+        // pre-created host func handles: (module, name) → Func. Needed so the
+        // wasm function index space can be reconstructed (imports resolve to
+        // these exact handles).
+        let mut func_defs: HashMap<(String, String), eng::Func> = HashMap::new();
         if let Some(l) = linker {
             for def in &l.defs {
                 match def {
@@ -1244,74 +1437,11 @@ impl Instance {
                         func,
                         trappable,
                     } => {
-                        let bound = core.thread_bound.tid;
-                        let f = HostFn(Rc::clone(func));
-                        if *trappable {
-                            let wrapped =
-                                move |mut caller: eng::Caller<'_, StoreData>,
-                                      params: &[eng::Val],
-                                      results: &mut [eng::Val]|
-                                 -> std::result::Result<(), eng::Error> {
-                                    assert_eq!(
-                                        bound,
-                                        std::thread::current().id(),
-                                        "wasmz-shim: host func invoked from a foreign thread"
-                                    );
-                                    let input: Vec<Val> = params
-                                        .iter()
-                                        .filter_map(val_from_wasmi_shim)
-                                        .collect();
-                                    let mut out: Vec<Val> =
-                                        results.iter().map(default_out_for).collect();
-                                    let memory = caller
-                                        .get_export("memory")
-                                        .and_then(|e| e.into_memory())
-                                        .map(|m| {
-                                            let len = m.data(&caller).len();
-                                            let ptr = m.data(&caller).as_ptr() as *mut u8;
-                                            (ptr, len)
-                                        });
-                                    match f.call(HostCaller { memory }, &input, &mut out) {
-                                        Ok(()) => {
-                                            for (dst, src) in results.iter_mut().zip(out) {
-                                                write_val(dst, src)?;
-                                            }
-                                            Ok(())
-                                        }
-                                        Err(msg) => Err(eng::Error::new(msg)),
-                                    }
-                                };
-                            eng_linker
-                                .func_new(module, name, ty.clone(), wrapped)
-                                .map_err(|e| err(ErrorKind::Link, e.to_string()))?;
-                        } else {
-                            let g = HostFn(Rc::clone(func));
-                            let wrapped =
-                                move |caller: eng::Caller<'_, StoreData>,
-                                      params: &[eng::Val],
-                                      results: &mut [eng::Val]|
-                                 -> std::result::Result<(), eng::Error> {
-                                    assert_eq!(
-                                        bound,
-                                        std::thread::current().id(),
-                                        "wasmz-shim: host func invoked from a foreign thread"
-                                    );
-                                    let input: Vec<Val> = params
-                                        .iter()
-                                        .filter_map(val_from_wasmi_shim)
-                                        .collect();
-                                    let mut out: Vec<Val> =
-                                        results.iter().map(default_out_for).collect();
-                                    let _ = g.call(HostCaller { memory: None }, &input, &mut out);
-                                    for (dst, src) in results.iter_mut().zip(out) {
-                                        write_val(dst, src)?;
-                                    }
-                                    Ok(())
-                                };
-                            eng_linker
-                                .func_new(module, name, ty.clone(), wrapped)
-                                .map_err(|e| err(ErrorKind::Link, e.to_string()))?;
-                        }
+                        let f = compile_def_func(core, ty, func, *trappable);
+                        func_defs.insert((module.clone(), name.clone()), f);
+                        eng_linker
+                            .define(module, name, eng::Extern::Func(f))
+                            .map_err(|e| err(ErrorKind::Link, e.to_string()))?;
                     }
                     Def::Memory { module, name, mem } => {
                         eng_linker
@@ -1349,11 +1479,36 @@ impl Instance {
         let inst = eng_linker
             .instantiate_and_start(&mut core.store, &module.module)
             .map_err(|e| err(ErrorKind::Link, e.to_string()))?;
+
+        // wasm function index space:
+        // - imported functions first, in binary import order
+        // - then exported defined functions, indices straight from the binary
+        let mut idx_map: HashMap<u32, eng::Func> = HashMap::new();
+        let mut fi = 0u32;
+        for (m, n, is_func) in &module.index.imports {
+            if *is_func {
+                if let Some(f) = func_defs.get(&(m.clone(), n.clone())) {
+                    idx_map.insert(fi, *f);
+                }
+                fi += 1;
+            }
+        }
+        for (name, idx) in &module.index.func_exports {
+            if let Some(f) = inst
+                .get_export(&core.store, name)
+                .and_then(|e| e.into_func())
+            {
+                idx_map.insert(*idx, f);
+            }
+        }
+
         let id = Rc::new(core.alloc_id());
         Ok(Self {
-            core: Rc::clone(&store.core),
+            core: store.core.clone(),
             inst,
             id,
+            module_index: Rc::clone(&module.index),
+            idx_map: RefCell::new(idx_map),
         })
     }
 
@@ -1390,17 +1545,28 @@ impl Instance {
     }
 
     pub fn export_func_info(&self, name: &str) -> Option<(u32, usize, usize)> {
-        self.core.borrow().thread_bound.assert();
-        let mut core = self.core.borrow_mut();
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let func = self.inst.get_export(&core.store, name)?.into_func()?;
         let ty = func.ty(&core.store);
-        let tok = core.register_func(func, *self.id) as u32;
-        Some((tok, ty.params().len(), ty.results().len()))
+        // the index comes from the module binary (lexe's module.metadata.exports
+        // carries the same number — they must agree)
+        let idx = *self.module_index.func_exports.get(name)?;
+        self.idx_map.borrow_mut().insert(idx, func);
+        Some((idx, ty.params().len(), ty.results().len()))
+    }
+
+    /// Resolves a wasm function index (or opaque synthetic token) to a Func.
+    fn func_by_index(&self, core: &StoreCore, func_index: u32) -> Option<eng::Func> {
+        if let Some(f) = self.idx_map.borrow().get(&func_index) {
+            return Some(*f);
+        }
+        core.funcs.get(&(func_index as u64)).map(|(f, _)| *f)
     }
 
     pub fn func_sig(&self, func_index: u32) -> Option<(Vec<ValKind>, Vec<ValKind>)> {
-        let core = self.core.borrow();
-        let (f, _) = core.funcs.get(&(func_index as u64))?;
+        let core = &*self.core;
+        let f = self.func_by_index(&core, func_index)?;
         let ty = f.ty(&core.store);
         let params = ty
             .params()
@@ -1417,16 +1583,8 @@ impl Instance {
 
     /// Calls the export `name`.
     pub fn call(&self, name: &str, args: &[Val], result_kinds: &[ValKind]) -> Result<Vec<Val>> {
-        self.core.borrow().thread_bound.assert();
-        let mut core = match self.core.try_borrow_mut() {
-            Ok(c) => c,
-            Err(_) => {
-                return Err(err(
-                    ErrorKind::Runtime,
-                    "reentrant wasm call from a host callback is not supported by the wasmi shim",
-                ))
-            }
-        };
+        self.core.thread_bound.assert();
+        let core = self.core.as_mut();
         let func = self
             .inst
             .get_export(&core.store, name)
@@ -1435,7 +1593,7 @@ impl Instance {
         let engine_args: Vec<eng::Val> = args
             .iter()
             .copied()
-            .map(|a| val_to_wasmi(&mut core, a))
+            .map(|a| val_to_wasmi(core, a))
             .collect();
         let mut engine_results: Vec<eng::Val> = result_kinds
             .iter()
@@ -1456,7 +1614,7 @@ impl Instance {
         let owner = *self.id;
         let out = engine_results
             .into_iter()
-            .map(|v| val_from_wasmi(&mut core, v, owner).unwrap_or(Val::I32(0)))
+            .map(|v| val_from_wasmi(core, v, owner).unwrap_or(Val::I32(0)))
             .collect();
         Ok(out)
     }
@@ -1467,26 +1625,16 @@ impl Instance {
         args: &[Val],
         result_kinds: &[ValKind],
     ) -> Result<Vec<Val>> {
-        let mut core = match self.core.try_borrow_mut() {
-            Ok(c) => c,
-            Err(_) => {
-                return Err(err(
-                    ErrorKind::Runtime,
-                    "reentrant wasm call from a host callback is not supported by the wasmi shim",
-                ))
-            }
-        };
-        let func = core
-            .funcs
-            .get(&(func_index as u64))
-            .map(|(f, _)| *f)
+        let core = self.core.as_mut();
+        let func = self
+            .func_by_index(&core, func_index)
             .ok_or_else(|| {
                 err(ErrorKind::Runtime, format!("unknown func index {func_index}"))
             })?;
         let engine_args: Vec<eng::Val> = args
             .iter()
             .copied()
-            .map(|a| val_to_wasmi(&mut core, a))
+            .map(|a| val_to_wasmi(core, a))
             .collect();
         let mut engine_results: Vec<eng::Val> = result_kinds
             .iter()
@@ -1498,34 +1646,34 @@ impl Instance {
         let owner = *self.id;
         let out = engine_results
             .into_iter()
-            .map(|v| val_from_wasmi(&mut core, v, owner).unwrap_or(Val::I32(0)))
+            .map(|v| val_from_wasmi(core, v, owner).unwrap_or(Val::I32(0)))
             .collect();
         Ok(out)
     }
 
     pub fn export_memory(&self, name: &str) -> Option<Memory> {
-        let core = self.core.borrow();
+        let core = &*self.core;
         let mem = self
             .inst
             .get_export(&core.store, name)?
             .into_memory()?;
         drop(core);
-        Some(Memory::bound(Rc::clone(&self.core), mem))
+        Some(Memory::bound(self.core.clone(), mem))
     }
 
     pub fn export_global(&self, name: &str) -> Option<Global> {
-        let core = self.core.borrow();
+        let core = &*self.core;
         let g = self.inst.get_export(&core.store, name)?.into_global()?;
         let id = Rc::new(core.alloc_id());
         Some(Global {
-            core: Rc::clone(&self.core),
+            core: self.core.clone(),
             g,
             id,
         })
     }
 
     pub fn export_table(&self, name: &str) -> Option<Table> {
-        let core = self.core.borrow();
+        let core = &*self.core;
         let t = self.inst.get_export(&core.store, name)?.into_table()?;
         let elem_kind = match t.ty(&core.store).element() {
             eng::RefType::Extern => ValKind::ExternRef,
@@ -1533,7 +1681,7 @@ impl Instance {
         };
         let id = Rc::new(core.alloc_id());
         Some(Table {
-            core: Rc::clone(&self.core),
+            core: self.core.clone(),
             t,
             elem_kind,
             id,
@@ -1543,7 +1691,7 @@ impl Instance {
 
     /// Returns the instance's default memory (first memory export).
     pub fn memory(&self) -> Option<(*mut u8, usize)> {
-        let core = self.core.borrow();
+        let core = &*self.core;
         for export in self.inst.exports(&core.store) {
             let ext = export.into_extern();
             if let eng::Extern::Memory(m) = ext {
@@ -1556,7 +1704,7 @@ impl Instance {
     }
 
     pub fn memory_grow(&self, pages: u64) -> bool {
-        let mut core = self.core.borrow_mut();
+        let core = self.core.as_mut();
         for export in self.inst.exports(&core.store) {
             let ext = export.into_extern();
             if let eng::Extern::Memory(m) = ext {
@@ -1567,7 +1715,7 @@ impl Instance {
     }
 
     pub fn is_memory64(&self) -> bool {
-        let core = self.core.borrow();
+        let core = &*self.core;
         for export in self.inst.exports(&core.store) {
             let ext = export.into_extern();
             if let eng::Extern::Memory(m) = ext {
@@ -1608,6 +1756,20 @@ mod tests {
         )
     "#;
 
+    /// Binary-encoded module: `add(i32,i32)->i32`, memory "mem" (1 page),
+    /// mutable i32 global "g" = 42 — same module as ADD_WAT, real bytes so the
+    /// wasmparser index recovery is exercised end-to-end.
+    /// (verified against node: add(20,22)=42, mem=1 page, g=42)
+    const ADD_WASM: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // type: (i32,i32)->i32
+        0x03, 0x02, 0x01, 0x00, // func 0: type 0
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: min 1
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x2a, 0x0b, // global i32 mut = 42
+        0x07, 0x11, 0x03, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x01, 0x67, 0x03, 0x00, // exports: add/mem/g
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, // code: add
+    ];
+
     fn wat_bytes(wat: &str) -> Vec<u8> {
         // wasmi with the `wat` default feature parses text directly.
         wat.as_bytes().to_vec()
@@ -1618,7 +1780,7 @@ mod tests {
         let engine = Engine::new().unwrap();
         let store = Store::new(&engine).unwrap();
         set_active_store(&store);
-        let module = Module::compile(&engine, &wat_bytes(ADD_WAT)).unwrap();
+        let module = Module::compile(&engine, ADD_WASM).unwrap();
         let inst = Instance::new(&store, &module, None).unwrap();
 
         let (tok, p, r) = inst.export_func_info("add").unwrap();
@@ -1631,7 +1793,7 @@ mod tests {
             .call_index(tok, &[Val::I32(1), Val::I32(2)], &[ValKind::I32])
             .unwrap();
         assert_eq!(out, vec![Val::I32(3)]);
-        assert!(validate(&wat_bytes(ADD_WAT)).is_ok());
+        assert!(validate(ADD_WASM).is_ok());
         assert!(validate(b"not wasm").is_err());
     }
 
@@ -1640,7 +1802,7 @@ mod tests {
         let engine = Engine::new().unwrap();
         let store = Store::new(&engine).unwrap();
         set_active_store(&store);
-        let module = Module::compile(&engine, &wat_bytes(ADD_WAT)).unwrap();
+        let module = Module::compile(&engine, ADD_WASM).unwrap();
         let inst = Instance::new(&store, &module, None).unwrap();
 
         let mut mem = inst.export_memory("mem").unwrap();
