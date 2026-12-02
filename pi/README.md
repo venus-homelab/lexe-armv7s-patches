@@ -42,6 +42,15 @@ Re-run after every `pi update self` (bundle is rewritten; the script locates
 the chunk by content marker, not filename). Rollback: restore the
 `chunk-*.js.bak-undici` file.
 
+## Status update (M5, 2026-12-02 evening)
+
+With WebAssembly restored in lexe (see `../wasmi-port/DESIGN.md`), this
+workaround was **reverted on-device**: the chunk backup was restored and the
+launcher runs plain `cli.js` again — pi now uses undici natively
+(llhttp-wasm → wasmi) and provider responses surface verbatim. The shim +
+patch remain here as a fallback mode (restore `pi.bak-fetchshim` launcher and
+re-run `patch-undici-noop.sh` if a no-WASM runtime is ever targeted again).
+
 ## Verification (2026-12-02, iPad4)
 
 - shim probe: `fetch("http://<host>:3080/")` → status + streamed body OK
