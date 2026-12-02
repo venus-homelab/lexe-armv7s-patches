@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$HOME/ios-armv7-builder/tools/darwin-ar" "$@"
