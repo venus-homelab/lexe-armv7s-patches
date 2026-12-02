@@ -20,6 +20,7 @@ checkout.
 | `scripts/shims/` | ar/ranlib → llvm-ar darwin-format shims |
 | `patches/lexe_fs/lib.rs.orig` | pre-pitch backup of the fs file we edited |
 | `pi/` | device-side patches for running pi on lexe (undici WASM workaround) |
+| `wasmi-port/` | in-progress: wasmi engine shim to restore WebAssembly (see `wasmi-port/DESIGN.md`) |
 
 ## Apply
 
