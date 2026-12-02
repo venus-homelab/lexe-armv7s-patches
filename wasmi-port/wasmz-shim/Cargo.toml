@@ -1,0 +1,9 @@
+[package]
+name = "wasmz-shim"
+version = "0.1.0"
+edition = "2021"
+description = "Drop-in replacement for the wasmz safe Rust API, backed by the wasmi engine"
+license = "MIT"
+
+[dependencies]
+wasmi = "2.0.5"
