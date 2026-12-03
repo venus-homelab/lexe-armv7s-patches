@@ -71,3 +71,20 @@ lexe runs on iPad4: `console.log`, `fs` sync APIs, `crypto.createHash`,
 Known gaps: `node:webassembly` removed (wasmz needs Zig 0.17, no iOS target;
 undici-based HTTP therefore needs the `pi/` workaround — a wasmi-engine port
 is planned to restore it), snmalloc removed on iOS.
+## 性能：release 构建（2026-12-03）
+
+lexe 直跑 release profile（`PROFILE=release`，build-lexe.sh 默认）：
+QuickJS/cc-rs C 代码从 dev 的 -O0 变 -O3 是质变。
+
+| 指标（iPad4/A6X 实机） | debug | release |
+|---|---|---|
+| 二进制 | 181MB | 17MB |
+| headless `pi -p` 冷启 | 21.2s | 7.45s |
+| TUI ready（herdr agent 注册为信号） | ~35s+ | **3.4s** |
+| 稳态 RSS | 90MB | 76MB |
+
+回归冒烟（release 全过）：ladder L1-L6（L6=undici fetch+SSE 7064B，
+即 wasmi_core 钉死修复原路径）、big 24250B、quickjs.wasm 637KB 加载
+153ms、TUI 交互闭环（completion_seq 递增）。
+
+注意：debug 构建保留作诊断（QuickJS/wasmi 断言），`PROFILE=debug` 可重建。

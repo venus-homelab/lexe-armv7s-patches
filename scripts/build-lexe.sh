@@ -16,10 +16,17 @@ export AR_armv7s_apple_ios="$HOME/ios-armv7-builder/tools/darwin-ar"
 export RANLIB_armv7s_apple_ios="$HOME/ios-armv7-builder/tools/darwin-ranlib"
 
 cd "$HOME/homelab/lexe-src"
-cargo build -q -j 2 -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios -p lexe
-BIN="$HOME/homelab/lexe-src/target/armv7s-apple-ios/debug/lexe"
+PROFILE="${PROFILE:-release}"   # release(默认,优化) | debug(带 QuickJS/wasmi 断言,诊断用)
+if [ "$PROFILE" = "release" ]; then
+  REL="-Zbuild-std=panic_abort,core,std --release"
+  BIN="$HOME/homelab/lexe-src/target/armv7s-apple-ios/release/lexe"
+else
+  REL="-Zbuild-std=panic_abort,core,std"
+  BIN="$HOME/homelab/lexe-src/target/armv7s-apple-ios/debug/lexe"
+fi
+cargo build -q -j 2 $REL --target armv7s-apple-ios -p lexe
 test -s "$BIN" || { echo "BUILD FAILED: $BIN missing/empty"; exit 1; }
 mkdir -p "$HOME/homelab/lexe-armv7s-patches/out"
-cp "$BIN" "$HOME/homelab/lexe-armv7s-patches/out/lexe"
-ls -la "$HOME/homelab/lexe-armv7s-patches/out/lexe"
-echo "LEXE BUILD OK"
+cp "$BIN" "$HOME/homelab/lexe-armv7s-patches/out/lexe-$PROFILE"
+ls -la "$HOME/homelab/lexe-armv7s-patches/out/lexe-$PROFILE"
+echo "LEXE BUILD OK ($PROFILE)"
