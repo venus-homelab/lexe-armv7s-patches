@@ -10,6 +10,7 @@ export IPHONEOS_DEPLOYMENT_TARGET=10.3
 export IOS_LD64="$HOME/ios-tool/x-ld64/bin/x86_64-apple-darwin13.4.0-ld"
 export IOS_STUBDIR="$HOME/ios-tool"
 export RUSTFLAGS="-C target-feature=-neon -C debuginfo=0"
+export TMPDIR="$HOME/homelab/tmp"   # 准则0: 构建/链接临时文件走根分区,不经 /tmp(usquota 边缘会顶穿工具后端)
 export CARGO_PROFILE_DEV_DEBUG=0
 # 防 target 目录失控(2026-12-03 清理 6.3G 复盘): 增量缓存是 fingerprint churn
 # 放大器(改 patch/RUSTFLAGS 就整体失效重开),关闭它;debug 产物体积是 release
