@@ -59,3 +59,16 @@ re-run `patch-undici-noop.sh` if a no-WASM runtime is ever targeted again).
   (`400 Model is unavailable`, `429 FreeUsageLimitError` — both upstream-side;
   the relay's free quota was exhausted that day). Client-side chain is fully
   working; no WASM error.
+
+## Update (2026-12-03) — 服役路径不用 fetch-shim；新增 abort 错误名补丁
+
+经设备实测（冒烟 + relay 日志对照）：**pi 1.7.0 的 completion/models 请求
+走 bundle 内嵌 undici 直连，不经 globalThis.fetch**——fetch-shim（无论
+v1/v2）在服役路径上不生效，只白搭一次 dynamic import 启动开销。launcher
+保持直连 `cli.js`（保留 `HERDR_AGENT=pi` 注入供 herdr agent 面板识别）；
+shim 与 entry 保留作 fallback 模式。chunk 补丁（`patch-keepalive.sh` +
+`patch-abort-name.sh`）直连同样生效。
+
+新增案例：`2026-12-03-informationalerror-aborted.md` — herdr attach 与 pi
+启动竞态触发 undici `InformationalError("aborted")` 糊屏，修复为
+`RequestAbortedError`（AbortError 语义，pi 静默处理）。
