@@ -94,3 +94,31 @@ sh /var/mobile/.pi/agent/pi-apply-patches.sh --smoke    # 追加真实冒烟（�
 
 案例：`2026-12-03-informationalerror-aborted.md`（糊屏，已修）、
 `2026-12-04-*` 并入 `2026-12-03-socket-idle-timeout.md` 家族。
+
+## Upgrade runbook (2026-12-04, pi 1.7.0 → 1.8.0 实录)
+
+`pi update self` 在 wrapper 装法是**死按钮**，两个原因：①它自身的 HTTPS
+版本检查在 lexe 无 CA 根证（`UnknownIssuer`，无跳过开关）；②wrapper 布局
+它只认 npm 安装。升级走两条路，末尾都自动跑四件套：
+
+```sh
+# A. 设备自治（推荐，大哥身边没宿主时）：
+ssh <device> 'sh /var/mobile/.pi/agent/pi-pkg-upgrade.sh [version]'
+#    registry 拉 tarball（iOS 10 curl 无根证 → -k，用 npm dist.shasum
+#    SHA1 校验兜底完整性）→ 换包（旧包 .bak-<ver>）→ 四件套 + --smoke
+
+# B. 宿主编排（CA 完整、md5 双侧复核）：
+~/homelab/lexe-armv7s-patches/pi/pi-upgrade.sh [version]
+```
+
+**1.8.0 踩坑记录（已修）**：新版改双层入口——`cli.js` 用
+`createRequire(import.meta.url)("./cli-runtime.js")` 加载运行时，但 lexe
+的 require-of-ESM 路径不填 `import.meta.url` → `createRequire(undefined)`
+TypeError。修法：`pi-entry.mjs` 自适应直牵（有 cli-runtime.js 直牵它，
+否则回退 cli.js；`enableCompileCache()` 一并跳过）。chunk 全部易名
+（chunk-F5RK6SS3.js），三个补丁脚本**曾把 chunk 文件名写死**，已全部改为
+按内容标记定位（noop 同款），1.8.0 上三注入点全部自动命中。
+
+**注意**：`pi-test/node_modules/@earendil-works/` 下还有 pi-tui/pi-ai/
+pi-mcp 等兄弟包，bundle 实测**不引用**（自包含），单包换即可；版本漂移
+只是观感问题。旧包备份链：`pi-coding-agent.bak-<ver>/`。
