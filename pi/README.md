@@ -72,7 +72,15 @@ re-run `patch-undici-noop.sh` if a no-WASM runtime is ever targeted again).
 - 原味 undici fetch 的 body 流在 lexe 上 hang（2026-12-04 实证：TUI 空转
   128s，relay 侧 2s 就 200——响应头到了、流不出字）。
 
-**修复 = 完整四件套**（pi update self 后全部重跑，顺序无关）：
+**修复 = 完整四件套**（`pi update self` 后一键复位）：
+```sh
+sh /var/mobile/.pi/agent/pi-apply-patches.sh            # 复位+结构自验
+sh /var/mobile/.pi/agent/pi-apply-patches.sh --smoke    # 追加真实冒烟（真调上游）
+```
+入口脚本 `pi-apply-patches.sh`：①launcher 检查/复位（pi-entry.mjs 入口 +
+`HERDR_AGENT=pi`，Safety net——update 不动 launcher）；②按序重跑三个 chunk
+补丁脚本（各自幂等、按内容标记定位、失败自带回滚）；③结构自验（三标记 +
+`pi --version`）；④可选 `--smoke` 真实链路冒烟。底层补丁脚本亦可单独重跑：
 1. launcher → `pi-entry.mjs`（shim v2 先行装载；保留 `HERDR_AGENT=pi`）
 2. `patch-undici-noop.sh`（复活：noop `configureHttpDispatcher`，理由从
    no-WASM 改为"防 install() 覆盖 shim"，脚本头注释已更新）
