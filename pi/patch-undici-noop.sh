@@ -1,22 +1,12 @@
 #!/bin/sh
-# patch-undici-noop.sh — neutralize pi's undici global-fetch install (no-WASM hosts)
-#
-# Why: pi's bundle calls configureHttpDispatcher(), which unconditionally does
-#   new undici.EnvHttpProxyAgent(...) + undici.setGlobalDispatcher(...) + undici.install()
-# undici >= 7 parses HTTP/1 with llhttp compiled to WebAssembly (llhttp-wasm.js)
-# and has NO JS fallback, so on runtimes without WebAssembly (our lexe armv7s
-# port) every request dies with:
-#   ERR_WEBASSEMBLY_NOT_SUPPORTED: WebAssembly is not supported in this
-#   environment, but is required for HTTP/1 parsing
-# After this patch configureHttpDispatcher() returns immediately, so
-# globalThis.fetch stays whatever was installed before pi's bundle loads —
-# on the iPad that is /var/mobile/.pi/agent/fetch-shim.mjs (node:http-based).
-#
-# Idempotent. `pi update self` rewrites the bundle — re-run this afterwards.
-# Verified on pi 1.7.0 (chunk-Q6QBNASS.js); the chunk hash name may change on
-# updates, so the marker is located by content, not filename.
-#
-# Usage: patch-undici-noop.sh [chunk-file-or-bundle-dir]
+# patch-undici-noop.sh — neutralize pi's undici global-fetch install
+# 2026-12-04 复活理由变更：不再是 no-WASM（wasmi 已恢复），而是——pi 的
+# configureHttpDispatcher() 里 undici.install() 会把先于 bundle 装载的
+# fetch-shim 覆盖掉，导致 completion 走原味 undici fetch：响应头 2s 到达、
+# body 流在 lexe 上永不吐字（2026-12-04 实证：TUI 空转 128s 后用户中断，
+# relay 侧 200 正常）。noop 后 SDK getDefaultFetch() 的裸 fetch 标识符
+# 解析到 shim（设备探针已验证 globalThis.fetch 赋值对自由标识符可见），
+# 流式经 dispatch-handler 稳如老狗。
 set -e
 
 BUNDLE="${1:-/var/mobile/pi-test/node_modules/@earendil-works/pi-coding-agent/dist/bundle}"

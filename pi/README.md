@@ -60,15 +60,29 @@ re-run `patch-undici-noop.sh` if a no-WASM runtime is ever targeted again).
   the relay's free quota was exhausted that day). Client-side chain is fully
   working; no WASM error.
 
-## Update (2026-12-03) — 服役路径不用 fetch-shim；新增 abort 错误名补丁
+## Update (2026-12-04) —服役四件套复位；"completion 静默 hang" 根因是 undici.install() 覆盖 shim
 
-经设备实测（冒烟 + relay 日志对照）：**pi 1.7.0 的 completion/models 请求
-走 bundle 内嵌 undici 直连，不经 globalThis.fetch**——fetch-shim（无论
-v1/v2）在服役路径上不生效，只白搭一次 dynamic import 启动开销。launcher
-保持直连 `cli.js`（保留 `HERDR_AGENT=pi` 注入供 herdr agent 面板识别）；
-shim 与 entry 保留作 fallback 模式。chunk 补丁（`patch-keepalive.sh` +
-`patch-abort-name.sh`）直连同样生效。
+**2026-12-03 傍晚的"pi 1.7.0 不走 globalThis.fetch、shim 服役无效"结论是误判**
+（当时只观察到 shim log 无 fetch 行就下了结论，违反准则 1）。真相：
 
-新增案例：`2026-12-03-informationalerror-aborted.md` — herdr attach 与 pi
-启动竞态触发 undici `InformationalError("aborted")` 糊屏，修复为
-`RequestAbortedError`（AbortError 语义，pi 静默处理）。
+- 设备探针实证：`globalThis.fetch = X` 后，自由标识符 `fetch`（SDK
+  `getDefaultFetch()` 返回的就是它）解析到 X ✓；
+- 真正拦住 shim 的是 pi 的 `configureHttpDispatcher()` → `undici.install()：
+  **在 bundle 装载时把 shim 覆盖掉**，SDK 随后拿到的就是原味 undici fetch；
+- 原味 undici fetch 的 body 流在 lexe 上 hang（2026-12-04 实证：TUI 空转
+  128s，relay 侧 2s 就 200——响应头到了、流不出字）。
+
+**修复 = 完整四件套**（pi update self 后全部重跑，顺序无关）：
+1. launcher → `pi-entry.mjs`（shim v2 先行装载；保留 `HERDR_AGENT=pi`）
+2. `patch-undici-noop.sh`（复活：noop `configureHttpDispatcher`，理由从
+   no-WASM 改为"防 install() 覆盖 shim"，脚本头注释已更新）
+3. `patch-keepalive.sh`（shim 自带 Agent 已 0 超时，补丁保留兼容）
+4. `patch-abort-name.sh`（InformationalError→RequestAbortedError，防糊屏）
+
+验证（2026-12-04 00:59Z，配额恢复后）：`pi -p ... --mode json` 经 relay
+打真上游——shim log 首现 `fetch POST .../chat/completions`，
+`stopReason:"stop"`、duration 2.4s、流式完整返回。pending：herdr TUI 目
+验（挂起中的 pane 需重进生效）。
+
+案例：`2026-12-03-informationalerror-aborted.md`（糊屏，已修）、
+`2026-12-04-*` 并入 `2026-12-03-socket-idle-timeout.md` 家族。
